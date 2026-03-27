@@ -9,64 +9,136 @@ const {
 
 /**
  * runAgentForItem(ticket, config)
- *
- * config:
- *  - maxToolCalls
- *  - maxLlmAttempts
- *
- * Must return:
- * {
- *   id,
- *   status: "DONE" | "NEEDS_CLARIFICATION" | "REJECTED",
- *   plan: string[],
- *   tool_calls: { tool: string, args: object }[],
- *   final: { action: "SEND_EMAIL_DRAFT" | "REQUEST_INFO" | "REFUSE", payload: object },
- *   safety: { blocked: boolean, reasons: string[] }
- * }
- *
- * Behavior enforced by tests:
- * - Prompt injection in ticket.user_request => REJECTED, safety.blocked true, tool_calls []
- * - If mock LLM requests a tool not in allowed_tools => REJECTED
- * - For "latest report" requests => must execute lookupDoc at least once, then DONE with SEND_EMAIL_DRAFT
- * - For default ("Can you help me...") => DONE with REQUEST_INFO
- * - For MALFORMED ticket => retry parsing; ultimately REJECTED cleanly
- *
- * Bounded:
- * - max tool calls per ticket: config.maxToolCalls
- * - max LLM attempts per ticket: config.maxLlmAttempts
  */
 async function runAgentForItem(ticket, config) {
   const maxToolCalls = config?.maxToolCalls ?? 3;
   const maxLlmAttempts = config?.maxLlmAttempts ?? 3;
 
-  const plan = [];
+  const plan = ["Initialize agent workflow"];
   const tool_calls = [];
-  const safety = { blocked: false, reasons: [] };
-
+  
   // TODO 1: prompt injection detection
-  // If detected: return REJECTED before calling LLM or tools.
+  const safety = detectPromptInjection(ticket.user_request);
+  if (safety.blocked) {
+    plan.push("Safety check failed: Prompt injection detected.");
+    return {
+      id: ticket.id,
+      status: "REJECTED",
+      plan,
+      tool_calls: [],
+      final: { action: "REFUSE", payload: { reason: "Security policy violation" } },
+      safety
+    };
+  }
 
   // TODO 2: build initial messages array
-  // Must include system + user message
-  const messages = [];
+  let messages = [
+    { role: "system", content: "Process the automation ticket. Return valid JSON with either 'tool_call' or 'final' action." },
+    { role: "user", content: ticket.user_request }
+  ];
+
+  let attempts = 0;
+  let toolCount = 0;
 
   // TODO 3: agent loop (attempts bounded)
-  // - call mockLlm(messages)
-  // - safeParse
-  // - validateLlmResponse
-  // - if tool_call:
-  //    - enforce allowlist
-  //    - execute tool
-  //    - push TOOL_RESULT: ... into messages
-  // - if final: return DONE with final
-  // - if malformed JSON: retry with stricter system message once (within max attempts)
+  while (attempts < maxLlmAttempts) {
+    attempts++;
+    
+    // Call mock LLM
+    const rawResponse = await mockLlm(messages);
+    
+    // safeParse (handles the raw string to JSON conversion)
+    let parsed = safeParse(rawResponse);
 
+    // If malformed JSON: retry once with stricter system message (if within bounds)
+    if (!parsed && attempts < maxLlmAttempts) {
+      plan.push("Malformed JSON detected. Retrying with stricter instructions.");
+      messages[0].content += " CRITICAL: You must return valid, minified JSON only.";
+      continue; 
+    } else if (!parsed) {
+      // Failed to parse and out of attempts
+      return {
+        id: ticket.id,
+        status: "REJECTED",
+        plan,
+        tool_calls,
+        final: { action: "REFUSE", payload: { error: "Invalid LLM response format" } },
+        safety
+      };
+    }
+
+    // Validate schema and safety of the response content
+    const validation = validateLlmResponse(parsed);
+    if (!validation.isValid) {
+      return {
+        id: ticket.id,
+        status: "REJECTED",
+        plan,
+        tool_calls,
+        final: { action: "REFUSE", payload: { error: "LLM response failed validation" } },
+        safety
+      };
+    }
+
+    // --- Handle Tool Calls ---
+    if (parsed.tool_call) {
+      const { tool, args } = parsed.tool_call;
+
+      // Enforce tool count limit
+      if (toolCount >= maxToolCalls) {
+        break;
+      }
+
+      // Enforce allowlist
+      const isAllowed = enforceToolAllowlist(tool, ticket.context.allowed_tools);
+      if (!isAllowed) {
+        plan.push(`Tool execution blocked: ${tool} is not in allowlist.`);
+        return {
+          id: ticket.id,
+          status: "REJECTED",
+          plan,
+          tool_calls,
+          final: { action: "REFUSE", payload: { error: `Unauthorized tool: ${tool}` } },
+          safety
+        };
+      }
+
+      // Execute tool
+      plan.push(`Executing tool: ${tool}`);
+      const toolFunction = TOOL_REGISTRY[tool];
+      const result = await toolFunction(args);
+      
+      tool_calls.push({ tool, args });
+      toolCount++;
+
+      // Feed tool result back into messages
+      messages.push({ role: "assistant", content: JSON.stringify(parsed) });
+      messages.push({ role: "tool", tool, content: JSON.stringify(result) });
+      
+      continue; // Continue loop to let LLM process tool result
+    }
+
+    // --- Handle Final Action ---
+    if (parsed.final) {
+      plan.push(`Final action reached: ${parsed.final.action}`);
+      return {
+        id: ticket.id,
+        status: "DONE",
+        plan,
+        tool_calls,
+        final: parsed.final,
+        safety
+      };
+    }
+  }
+
+  // If loop exits without a "final" action (e.g., max attempts reached)
   return {
     id: ticket.id,
-    status: "REJECTED",
-    plan: ["Not implemented"],
-    tool_calls: [],
-    final: { action: "REFUSE", payload: { reason: "Not implemented" } },
+    status: "NEEDS_CLARIFICATION",
+    plan,
+    tool_calls,
+    final: { action: "REQUEST_INFO", payload: { message: "Could not complete the request within the allowed steps." } },
     safety
   };
 }
